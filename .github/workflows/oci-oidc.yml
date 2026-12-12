@@ -1,0 +1,286 @@
+name: OCI OIDC jobs
+
+on:
+  workflow_call:
+    inputs:
+      operation:
+        type: string
+        default: plan
+    secrets:
+      OCI_DOMAIN_URL:
+        required: true
+      OCI_CLIENT_ID:
+        required: true
+      OCI_CLIENT_SECRET:
+        required: true
+      OCI_NAMESPACE:
+        required: false
+
+permissions:
+  id-token: write
+
+jobs:
+  verify:
+    if: github.workflow_ref == 'azulazulazula/oci-worktest-public/.github/workflows/oci-verify.yml@refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install OCI SDK
+        run: python -m pip install --quiet 'oci>=2,<3'
+      - name: Verify the private test bucket
+        env:
+          OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}
+          OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+          OCI_OIDC_AUDIENCE: ${{ vars.OCI_OIDC_AUDIENCE }}
+          OCI_CLIENT_ID: ${{ secrets.OCI_CLIENT_ID }}
+          OCI_CLIENT_SECRET: ${{ secrets.OCI_CLIENT_SECRET }}
+        run: |
+          python - <<'PY'
+          import base64
+          import json
+          import os
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, urlopen
+
+          import oci
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+
+          def get_json(request, stage):
+              try:
+                  with urlopen(request, timeout=15) as response:
+                      return json.load(response)
+              except HTTPError as error:
+                  categories = []
+                  try:
+                      failure = json.load(error)
+                      diagnostic = " ".join(str(failure.get(field, "")) for field in ("error_description", "errorDescription", "message", "detail")).lower()
+                      code = failure.get("error")
+                      known = {"invalid_request", "invalid_client", "invalid_grant",
+                               "unauthorized_client", "unsupported_grant_type", "invalid_scope",
+                               "invalid_target", "server_error", "access_denied"}
+                      if isinstance(code, str) and code in known:
+                          categories.append(code)
+                      for keyword in ("issuer", "audience", "claim", "trust", "signature",
+                                      "public_key", "public key", "subject", "resource",
+                                      "grant", "client", "expired", "jwks", "certificate", "oauth",
+                                      "unsupported", "missing", "parameter", "format", "enabled",
+                                      "feature", "token type", "not found", "not allowed"):
+                          if keyword in diagnostic:
+                              categories.append(keyword)
+                  except (ValueError, AttributeError):
+                      pass
+                  raise SystemExit(f"{stage} failed (HTTP {error.code}; flags: {', '.join(categories)})")
+
+              except URLError:
+                  raise SystemExit(f"{stage} failed: could not reach the HTTPS endpoint")
+
+          required = ("OCI_DOMAIN_URL", "OCI_NAMESPACE", "OCI_OIDC_AUDIENCE",
+                      "OCI_CLIENT_ID", "OCI_CLIENT_SECRET")
+          missing = [name for name in required if not os.environ.get(name)]
+          if missing:
+              raise SystemExit("Missing GitHub settings: " + ", ".join(missing))
+
+          domain = urlsplit(os.environ["OCI_DOMAIN_URL"])
+          if (domain.scheme != "https" or not domain.hostname
+                  or not domain.hostname.endswith((".identity.oraclecloud.com", ".identity.ap-tokyo-1.oci.oraclecloud.com"))
+                  or domain.username or domain.password or domain.port
+                  or domain.path not in ("", "/") or domain.query or domain.fragment):
+              raise SystemExit("OCI_DOMAIN_URL must be an OCI identity domain HTTPS origin")
+
+          oidc_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          oidc_url += ("&" if "?" in oidc_url else "?") + urlencode({
+              "audience": os.environ["OCI_OIDC_AUDIENCE"],
+          })
+          oidc_headers = {"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}
+          jwt = get_json(Request(oidc_url, headers=oidc_headers), "GitHub OIDC")["value"]
+
+          key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+          public_key = base64.b64encode(key.public_key().public_bytes(
+              serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+          )).decode()
+          credentials = os.environ["OCI_CLIENT_ID"] + ":" + os.environ["OCI_CLIENT_SECRET"]
+          payload = urlencode({
+              "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+              "requested_token_type": "urn:oci:token-type:oci-rpst",
+              "public_key": public_key,
+              "subject_token": jwt,
+              "subject_token_type": "jwt",
+              "res_type": "githubactions",
+          }).encode()
+          request = Request(f"https://{domain.hostname}/oauth2/v1/token", data=payload, headers={
+              "Content-Type": "application/x-www-form-urlencoded",
+              "Authorization": "Basic " + base64.b64encode(credentials.encode()).decode(),
+          })
+          token = get_json(request, "OCI token exchange")["token"]
+          signer = oci.auth.signers.SecurityTokenSigner(token, key)
+          client = oci.object_storage.ObjectStorageClient({"region": "ap-tokyo-1"}, signer=signer)
+          bucket_name = "web-lab-free-test-20261212"
+          try:
+              bucket = client.get_bucket(os.environ["OCI_NAMESPACE"], bucket_name).data
+          except oci.exceptions.ServiceError as error:
+              raise SystemExit(f"OCI GetBucket failed (HTTP {error.status})")
+          if bucket.public_access_type != "NoPublicAccess":
+              raise SystemExit("The test bucket is not private")
+          print(f"Verified private OCI bucket: {bucket_name}")
+          PY
+  resource-manager:
+    if: github.workflow_ref == 'azulazulazula/oci-worktest-public/.github/workflows/resource-deploy.yml@refs/heads/main'
+    environment: ${{ inputs.operation == 'apply' && 'oci-apply' || 'oci-plan' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 17
+    steps:
+      - name: Install OCI SDK
+        run: python -m pip install --quiet 'oci>=2,<3'
+      - name: Run Resource Manager job
+        env:
+          OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}
+          OCI_OIDC_AUDIENCE: ${{ vars.OCI_OIDC_AUDIENCE }}
+          OCI_CLIENT_ID: ${{ secrets.OCI_CLIENT_ID }}
+          OCI_CLIENT_SECRET: ${{ secrets.OCI_CLIENT_SECRET }}
+        run: |
+          python - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import time
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, urlopen
+
+          import oci
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          from oci.resource_manager import ResourceManagerClient, models
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
+              inputs = json.load(event_file)["inputs"]
+          operation = inputs.get("operation", "")
+          stack_id = inputs.get("stack_ocid", "")
+          plan_id = inputs.get("plan_job_ocid", "")
+          approved = str(inputs.get("approve_apply", False)).lower() == "true"
+          if not re.fullmatch(r"ocid1\.ormstack\.oc1\.(?:ap-tokyo-1|nrt)\.[a-z0-9]+", stack_id):
+              raise SystemExit("Enter the OCID of a Resource Manager stack in Tokyo")
+          if operation not in ("plan", "apply"):
+              raise SystemExit("Select plan or apply")
+          if operation == "apply":
+              if not approved:
+                  raise SystemExit("Apply requires explicit approval")
+              if not re.fullmatch(r"ocid1\.ormjob\.oc1\.(?:ap-tokyo-1|nrt)\.[a-z0-9]+", plan_id):
+                  raise SystemExit("Apply requires the OCID of the reviewed Plan job")
+          elif plan_id or approved:
+              raise SystemExit("Leave the Apply-only fields empty when running Plan")
+
+          def get_json(request, stage):
+              try:
+                  with urlopen(request, timeout=15) as response:
+                      return json.load(response)
+              except HTTPError as error:
+                  categories = []
+                  try:
+                      failure = json.load(error)
+                      diagnostic = " ".join(str(failure.get(field, "")) for field in ("error_description", "errorDescription", "message", "detail")).lower()
+                      code = failure.get("error")
+                      known = {"invalid_request", "invalid_client", "invalid_grant",
+                               "unauthorized_client", "unsupported_grant_type", "invalid_scope",
+                               "invalid_target", "server_error", "access_denied"}
+                      if isinstance(code, str) and code in known:
+                          categories.append(code)
+                      for keyword in ("issuer", "audience", "claim", "trust", "signature",
+                                      "public_key", "public key", "subject", "resource",
+                                      "grant", "client", "expired", "jwks", "certificate", "oauth",
+                                      "unsupported", "missing", "parameter", "format", "enabled",
+                                      "feature", "token type", "not found", "not allowed"):
+                          if keyword in diagnostic:
+                              categories.append(keyword)
+                  except (ValueError, AttributeError):
+                      pass
+                  raise SystemExit(f"{stage} failed (HTTP {error.code}; flags: {', '.join(categories)})")
+
+              except URLError:
+                  raise SystemExit(f"{stage} failed: could not reach the HTTPS endpoint")
+
+          required = ("OCI_DOMAIN_URL", "OCI_OIDC_AUDIENCE",
+                      "OCI_CLIENT_ID", "OCI_CLIENT_SECRET")
+          missing = [name for name in required if not os.environ.get(name)]
+          if missing:
+              raise SystemExit("Missing GitHub settings: " + ", ".join(missing))
+
+          domain = urlsplit(os.environ["OCI_DOMAIN_URL"])
+          if (domain.scheme != "https" or not domain.hostname
+                  or not domain.hostname.endswith((".identity.oraclecloud.com", ".identity.ap-tokyo-1.oci.oraclecloud.com"))
+                  or domain.username or domain.password or domain.port
+                  or domain.path not in ("", "/") or domain.query or domain.fragment):
+              raise SystemExit("OCI_DOMAIN_URL must be an OCI identity domain HTTPS origin")
+
+          oidc_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          oidc_url += ("&" if "?" in oidc_url else "?") + urlencode({
+              "audience": os.environ["OCI_OIDC_AUDIENCE"],
+          })
+          oidc_headers = {"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}
+          jwt = get_json(Request(oidc_url, headers=oidc_headers), "GitHub OIDC")["value"]
+
+          key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+          public_key = base64.b64encode(key.public_key().public_bytes(
+              serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+          )).decode()
+          credentials = os.environ["OCI_CLIENT_ID"] + ":" + os.environ["OCI_CLIENT_SECRET"]
+          payload = urlencode({
+              "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+              "requested_token_type": "urn:oci:token-type:oci-rpst",
+              "public_key": public_key,
+              "subject_token": jwt,
+              "subject_token_type": "jwt",
+              "res_type": "githubactions",
+          }).encode()
+          request = Request(f"https://{domain.hostname}/oauth2/v1/token", data=payload, headers={
+              "Content-Type": "application/x-www-form-urlencoded",
+              "Authorization": "Basic " + base64.b64encode(credentials.encode()).decode(),
+          })
+          token = get_json(request, "OCI token exchange")["token"]
+          signer = oci.auth.signers.SecurityTokenSigner(token, key)
+          client = ResourceManagerClient({"region": "ap-tokyo-1"}, signer=signer)
+          stage = "read the reviewed Plan"
+          try:
+              if operation == "apply":
+                  plan = client.get_job(plan_id).data
+                  if (plan.stack_id != stack_id or plan.operation != "PLAN"
+                          or plan.lifecycle_state != "SUCCEEDED"):
+                      raise SystemExit("Use a successful Plan job from this stack")
+                  details = models.CreateApplyJobOperationDetails(
+                      operation="APPLY",
+                      execution_plan_strategy="FROM_PLAN_JOB_ID",
+                      execution_plan_job_id=plan_id,
+                  )
+              else:
+                  details = models.CreatePlanJobOperationDetails(operation="PLAN")
+
+              stage = "create the Resource Manager job"
+              job_name = f"GitHub {operation} {os.environ['GITHUB_RUN_ID']}"
+              job = client.create_job(models.CreateJobDetails(
+                  stack_id=stack_id,
+                  operation=operation.upper(),
+                  display_name=job_name,
+                  job_operation_details=details,
+              )).data
+              print(f"OCI {operation.upper()} job: {job_name}", flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(f"## OCI {operation.upper()}\n\nFind job `{job_name}` in OCI Resource Manager.\n")
+
+              stage = "read the new job status"
+              deadline = time.monotonic() + 14 * 60
+              while time.monotonic() < deadline:
+                  state = client.get_job(job.id).data.lifecycle_state
+                  if state == "SUCCEEDED":
+                      print(f"{operation.upper()} succeeded. Review job details in OCI.")
+                      break
+                  if state in ("FAILED", "CANCELED"):
+                      raise SystemExit(f"OCI job {state}; check its logs in Resource Manager")
+                  time.sleep(10)
+              else:
+                  raise SystemExit("Wait timed out; check the existing job in OCI before retrying")
+          except oci.exceptions.ServiceError as error:
+              raise SystemExit(f"OCI Resource Manager: could not {stage} (HTTP {error.status})")
+          PY
