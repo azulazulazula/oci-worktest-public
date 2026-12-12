@@ -26,7 +26,7 @@ jobs:
           import base64
           import json
           import os
-          from urllib.error import HTTPError
+          from urllib.error import HTTPError, URLError
           from urllib.parse import urlencode, urlsplit
           from urllib.request import Request, urlopen
 
@@ -60,6 +60,9 @@ jobs:
                       pass
                   raise SystemExit(f"{stage} failed (HTTP {error.code}; flags: {', '.join(categories)})")
 
+              except URLError:
+                  raise SystemExit(f"{stage} failed: could not reach the HTTPS endpoint")
+
           required = ("OCI_DOMAIN_URL", "OCI_NAMESPACE", "OCI_OIDC_AUDIENCE",
                       "OCI_CLIENT_ID", "OCI_CLIENT_SECRET")
           missing = [name for name in required if not os.environ.get(name)]
@@ -68,7 +71,7 @@ jobs:
 
           domain = urlsplit(os.environ["OCI_DOMAIN_URL"])
           if (domain.scheme != "https" or not domain.hostname
-                  or not domain.hostname.endswith(".identity.oraclecloud.com")
+                  or not domain.hostname.endswith((".identity.oraclecloud.com", ".identity.ap-tokyo-1.oci.oraclecloud.com"))
                   or domain.username or domain.password or domain.port
                   or domain.path not in ("", "/") or domain.query or domain.fragment):
               raise SystemExit("OCI_DOMAIN_URL must be an OCI identity domain HTTPS origin")
