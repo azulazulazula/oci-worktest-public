@@ -6,6 +6,15 @@ on:
       operation:
         type: string
         default: plan
+      stack_ocid:
+        type: string
+        default: ''
+      plan_job_ocid:
+        type: string
+        default: ''
+      approve_apply:
+        type: boolean
+        default: false
     secrets:
       OCI_DOMAIN_URL:
         required: true

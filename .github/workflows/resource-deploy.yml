@@ -39,3 +39,6 @@ jobs:
       OCI_CLIENT_SECRET: ${{ secrets.OCI_CLIENT_SECRET }}
     with:
       operation: ${{ inputs.operation }}
+      stack_ocid: ${{ inputs.stack_ocid }}
+      plan_job_ocid: ${{ inputs.plan_job_ocid }}
+      approve_apply: ${{ inputs.approve_apply }}
