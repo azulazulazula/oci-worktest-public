@@ -256,13 +256,19 @@ jobs:
           })
           token = get_json(request, "OCI token exchange")["token"]
           signer = oci.auth.signers.SecurityTokenSigner(token, key)
+          import uuid
+
+          def job_display_name(operation, run_id, attempt):
+              suffix = run_id if attempt == "1" else f"{run_id}.{attempt}"
+              return f"GitHub {operation} {suffix}"
+
           client = ResourceManagerClient({"region": "ap-tokyo-1"}, signer=signer)
           stage = "read the reviewed Plan"
           try:
               if operation == "apply":
                   jobs = client.list_jobs(
                       stack_id=stack_id,
-                      display_name=f"GitHub plan {plan_run}",
+                      display_name=job_display_name("plan", *plan_run.split(".")),
                       sort_by="DISPLAYNAME",
                       lifecycle_state="SUCCEEDED",
                       limit=2,
@@ -280,13 +286,19 @@ jobs:
                   details = models.CreatePlanJobOperationDetails(operation="PLAN")
 
               stage = "create the Resource Manager job"
-              job_name = f"GitHub {operation} {os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
+              run_id = os.environ["GITHUB_RUN_ID"]
+              attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+              job_name = job_display_name(operation, run_id, attempt)
+              retry_token = uuid.uuid5(
+                  uuid.NAMESPACE_URL,
+                  f"{os.environ['GITHUB_REPOSITORY']}/{run_id}/{attempt}/{operation}/{stack_id}",
+              ).hex
               job = client.create_job(models.CreateJobDetails(
                   stack_id=stack_id,
                   operation=operation.upper(),
                   display_name=job_name,
                   job_operation_details=details,
-              )).data
+              ), opc_retry_token=retry_token).data
               print(f"OCI {operation.upper()} job: {job_name}", flush=True)
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
                   summary.write(f"## OCI {operation.upper()}\n\nFind job `{job_name}` in OCI Resource Manager.\n")
@@ -304,5 +316,16 @@ jobs:
               else:
                   raise SystemExit("Wait timed out; check the existing job in OCI before retrying")
           except oci.exceptions.ServiceError as error:
-              raise SystemExit(f"OCI Resource Manager: could not {stage} (HTTP {error.status})")
+              known_codes = {
+                  "TooManyRequests", "LimitExceeded", "QuotaExceeded",
+                  "NotAuthorizedOrNotFound", "InvalidParameter", "Conflict",
+              }
+              code = error.code if error.code in known_codes else "Other"
+              message = (error.message or "").lower()
+              flags = [word for word in ("tenancy", "limit", "quota", "concurrent", "capacity", "rate")
+                       if word in message]
+              raise SystemExit(
+                  f"OCI Resource Manager: could not {stage} "
+                  f"(HTTP {error.status}, {code}, flags: {', '.join(flags)})"
+              )
           PY
