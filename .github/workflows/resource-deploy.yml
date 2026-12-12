@@ -11,12 +11,15 @@ on:
         options:
           - plan
           - apply
-      stack_ocid:
-        description: "対象の既存 Resource Manager スタックの OCID"
+      stack_alias:
+        description: "対象スタックの別名（OCID は入力しない）"
         required: true
-        type: string
-      plan_job_ocid:
-        description: "Apply 時に使用する、確認済みの Plan ジョブの OCID"
+        type: choice
+        default: DEMO
+        options:
+          - DEMO
+      plan_run:
+        description: "Apply 時に使用する Plan の実行 ID と試行番号（例: 123456.1）"
         type: string
       approve_apply:
         description: "Plan を確認し、この変更の適用を承認する"
@@ -27,7 +30,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: oci-resource-manager-${{ inputs.stack_ocid }}
+  group: oci-resource-manager-${{ inputs.stack_alias }}
   cancel-in-progress: false
 
 jobs:
@@ -37,8 +40,9 @@ jobs:
       OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}
       OCI_CLIENT_ID: ${{ secrets.OCI_CLIENT_ID }}
       OCI_CLIENT_SECRET: ${{ secrets.OCI_CLIENT_SECRET }}
+      OCI_STACK_OCID: ${{ secrets[format('OCI_STACK_{0}', inputs.stack_alias)] }}
     with:
       operation: ${{ inputs.operation }}
-      stack_ocid: ${{ inputs.stack_ocid }}
-      plan_job_ocid: ${{ inputs.plan_job_ocid }}
+      stack_alias: ${{ inputs.stack_alias }}
+      plan_run: ${{ inputs.plan_run }}
       approve_apply: ${{ inputs.approve_apply }}

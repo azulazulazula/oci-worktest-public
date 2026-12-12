@@ -6,10 +6,10 @@ on:
       operation:
         type: string
         default: plan
-      stack_ocid:
+      stack_alias:
         type: string
-        default: ''
-      plan_job_ocid:
+        default: DEMO
+      plan_run:
         type: string
         default: ''
       approve_apply:
@@ -23,6 +23,8 @@ on:
       OCI_CLIENT_SECRET:
         required: true
       OCI_NAMESPACE:
+        required: false
+      OCI_STACK_OCID:
         required: false
 
 permissions:
@@ -148,6 +150,7 @@ jobs:
           OCI_OIDC_AUDIENCE: ${{ vars.OCI_OIDC_AUDIENCE }}
           OCI_CLIENT_ID: ${{ secrets.OCI_CLIENT_ID }}
           OCI_CLIENT_SECRET: ${{ secrets.OCI_CLIENT_SECRET }}
+          OCI_STACK_OCID: ${{ secrets.OCI_STACK_OCID }}
         run: |
           python - <<'PY'
           import base64
@@ -167,19 +170,22 @@ jobs:
           with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
               inputs = json.load(event_file)["inputs"]
           operation = inputs.get("operation", "")
-          stack_id = inputs.get("stack_ocid", "")
-          plan_id = inputs.get("plan_job_ocid", "")
+          stack_alias = inputs.get("stack_alias", "")
+          plan_run = inputs.get("plan_run", "")
+          stack_id = os.environ.get("OCI_STACK_OCID", "")
           approved = str(inputs.get("approve_apply", False)).lower() == "true"
+          if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,31}", stack_alias):
+              raise SystemExit("Enter an uppercase stack alias, such as DEMO")
           if not re.fullmatch(r"ocid1\.ormstack\.oc1\.(?:ap-tokyo-1|nrt)\.[a-z0-9]+", stack_id):
-              raise SystemExit("Enter the OCID of a Resource Manager stack in Tokyo")
+              raise SystemExit("The selected stack alias is not configured for Tokyo")
           if operation not in ("plan", "apply"):
               raise SystemExit("Select plan or apply")
           if operation == "apply":
               if not approved:
                   raise SystemExit("Apply requires explicit approval")
-              if not re.fullmatch(r"ocid1\.ormjob\.oc1\.(?:ap-tokyo-1|nrt)\.[a-z0-9]+", plan_id):
-                  raise SystemExit("Apply requires the OCID of the reviewed Plan job")
-          elif plan_id or approved:
+              if not re.fullmatch(r"[0-9]+\.[1-9][0-9]*", plan_run):
+                  raise SystemExit("Apply requires the reviewed Plan run ID and attempt, such as 123456.1")
+          elif plan_run or approved:
               raise SystemExit("Leave the Apply-only fields empty when running Plan")
 
           def get_json(request, stage):
@@ -254,10 +260,17 @@ jobs:
           stage = "read the reviewed Plan"
           try:
               if operation == "apply":
-                  plan = client.get_job(plan_id).data
-                  if (plan.stack_id != stack_id or plan.operation != "PLAN"
-                          or plan.lifecycle_state != "SUCCEEDED"):
-                      raise SystemExit("Use a successful Plan job from this stack")
+                  jobs = client.list_jobs(
+                      stack_id=stack_id,
+                      display_name=f"GitHub plan {plan_run}",
+                      sort_by="DISPLAYNAME",
+                      lifecycle_state="SUCCEEDED",
+                      limit=2,
+                  ).data
+                  plans = [job for job in jobs if job.operation == "PLAN" and job.stack_id == stack_id]
+                  if len(plans) != 1:
+                      raise SystemExit("Use a successful Plan run and attempt from this stack")
+                  plan_id = plans[0].id
                   details = models.CreateApplyJobOperationDetails(
                       operation="APPLY",
                       execution_plan_strategy="FROM_PLAN_JOB_ID",
@@ -267,7 +280,7 @@ jobs:
                   details = models.CreatePlanJobOperationDetails(operation="PLAN")
 
               stage = "create the Resource Manager job"
-              job_name = f"GitHub {operation} {os.environ['GITHUB_RUN_ID']}"
+              job_name = f"GitHub {operation} {os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
               job = client.create_job(models.CreateJobDetails(
                   stack_id=stack_id,
                   operation=operation.upper(),
