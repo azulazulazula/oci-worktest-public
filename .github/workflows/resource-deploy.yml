@@ -1,0 +1,130 @@
+name: リソース投入
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Plan で変更を確認し、Apply で確認済みの Plan を反映"
+        required: true
+        type: choice
+        default: plan
+        options:
+          - plan
+          - apply
+      stack_ocid:
+        description: "対象の既存 Resource Manager スタックの OCID"
+        required: true
+        type: string
+      plan_job_ocid:
+        description: "Apply 時に使用する、確認済みの Plan ジョブの OCID"
+        type: string
+      approve_apply:
+        description: "Plan を確認し、この変更の適用を承認する"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: oci-resource-manager-${{ inputs.stack_ocid }}
+  cancel-in-progress: false
+
+jobs:
+  resource-manager:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 17
+    steps:
+      - name: Install OCI SDK
+        run: python -m pip install --quiet 'oci>=2,<3'
+      - name: Run Resource Manager job
+        env:
+          OCI_DEPLOY_TENANCY_OCID: ${{ secrets.OCI_DEPLOY_TENANCY_OCID }}
+          OCI_DEPLOY_USER_OCID: ${{ secrets.OCI_DEPLOY_USER_OCID }}
+          OCI_DEPLOY_KEY_FINGERPRINT: ${{ secrets.OCI_DEPLOY_KEY_FINGERPRINT }}
+          OCI_DEPLOY_PRIVATE_KEY: ${{ secrets.OCI_DEPLOY_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import time
+
+          import oci
+          from oci.resource_manager import ResourceManagerClient, models
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
+              inputs = json.load(event_file)["inputs"]
+          operation = inputs.get("operation", "")
+          stack_id = inputs.get("stack_ocid", "")
+          plan_id = inputs.get("plan_job_ocid", "")
+          approved = str(inputs.get("approve_apply", False)).lower() == "true"
+          if not re.fullmatch(r"ocid1\.ormstack\.oc1\.(?:ap-tokyo-1|nrt)\.[a-z0-9]+", stack_id):
+              raise SystemExit("Enter the OCID of a Resource Manager stack in Tokyo")
+          if operation not in ("plan", "apply"):
+              raise SystemExit("Select plan or apply")
+          if operation == "apply":
+              if not approved:
+                  raise SystemExit("Apply requires explicit approval")
+              if not re.fullmatch(r"ocid1\.ormjob\.oc1\.(?:ap-tokyo-1|nrt)\.[a-z0-9]+", plan_id):
+                  raise SystemExit("Apply requires the OCID of the reviewed Plan job")
+          elif plan_id or approved:
+              raise SystemExit("Leave the Apply-only fields empty when running Plan")
+
+          required = (
+              "OCI_DEPLOY_TENANCY_OCID", "OCI_DEPLOY_USER_OCID",
+              "OCI_DEPLOY_KEY_FINGERPRINT", "OCI_DEPLOY_PRIVATE_KEY",
+          )
+          missing = [name for name in required if not os.environ.get(name)]
+          if missing:
+              raise SystemExit("Missing GitHub settings: " + ", ".join(missing))
+
+          client = ResourceManagerClient({
+              "region": "ap-tokyo-1",
+              "tenancy": os.environ["OCI_DEPLOY_TENANCY_OCID"],
+              "user": os.environ["OCI_DEPLOY_USER_OCID"],
+              "fingerprint": os.environ["OCI_DEPLOY_KEY_FINGERPRINT"],
+              "key_content": os.environ["OCI_DEPLOY_PRIVATE_KEY"],
+          })
+          stage = "read the reviewed Plan"
+          try:
+              if operation == "apply":
+                  plan = client.get_job(plan_id).data
+                  if (plan.stack_id != stack_id or plan.operation != "PLAN"
+                          or plan.lifecycle_state != "SUCCEEDED"):
+                      raise SystemExit("Use a successful Plan job from this stack")
+                  details = models.CreateApplyJobOperationDetails(
+                      operation="APPLY",
+                      execution_plan_strategy="FROM_PLAN_JOB_ID",
+                      execution_plan_job_id=plan_id,
+                  )
+              else:
+                  details = models.CreatePlanJobOperationDetails(operation="PLAN")
+
+              stage = "create the Resource Manager job"
+              job_name = f"GitHub {operation} {os.environ['GITHUB_RUN_ID']}"
+              job = client.create_job(models.CreateJobDetails(
+                  stack_id=stack_id,
+                  operation=operation.upper(),
+                  display_name=job_name,
+                  job_operation_details=details,
+              )).data
+              print(f"OCI {operation.upper()} job: {job_name}", flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(f"## OCI {operation.upper()}\n\nFind job `{job_name}` in OCI Resource Manager.\n")
+
+              stage = "read the new job status"
+              deadline = time.monotonic() + 14 * 60
+              while time.monotonic() < deadline:
+                  state = client.get_job(job.id).data.lifecycle_state
+                  if state == "SUCCEEDED":
+                      print(f"{operation.upper()} succeeded. Review job details in OCI.")
+                      break
+                  if state in ("FAILED", "CANCELED"):
+                      raise SystemExit(f"OCI job {state}; check its logs in Resource Manager")
+                  time.sleep(10)
+              else:
+                  raise SystemExit("Wait timed out; check the existing job in OCI before retrying")
+          except oci.exceptions.ServiceError as error:
+              raise SystemExit(f"OCI Resource Manager: could not {stage} (HTTP {error.status})")
+          PY
