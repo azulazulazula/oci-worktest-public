@@ -18,6 +18,7 @@ on:
         default: DEMO
         options:
           - DEMO
+          - DRUPAL
       plan_run:
         description: "Apply 時に使用する Plan の実行 ID と試行番号（例: 123456.1）"
         type: string

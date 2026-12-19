@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Retries=5 update
+apt-get -o Acquire::Retries=5 install -y postgresql-16 postgresql-contrib iptables-persistent
+systemctl enable --now postgresql
+
+runuser -u postgres -- psql -v ON_ERROR_STOP=1 <<'SQL'
+SELECT 'CREATE ROLE drupal LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'drupal')\gexec
+SELECT 'CREATE DATABASE drupal OWNER drupal' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'drupal')\gexec
+SQL
+runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d drupal -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm;'
+
+printf "listen_addresses = 'localhost,${db_ip}'\npassword_encryption = 'scram-sha-256'\n" \
+    >/etc/postgresql/16/main/conf.d/10-drupal.conf
+hba=/etc/postgresql/16/main/pg_hba.conf
+rule='hostssl drupal drupal ${drupal_ip}/32 scram-sha-256'
+grep -Fxq "$rule" "$hba" || printf '\n%s\n' "$rule" >>"$hba"
+iptables -C INPUT -s ${drupal_ip}/32 -p tcp --dport 5432 -j ACCEPT 2>/dev/null ||
+    iptables -I INPUT -s ${drupal_ip}/32 -p tcp --dport 5432 -j ACCEPT
+netfilter-persistent save
+systemctl restart postgresql
