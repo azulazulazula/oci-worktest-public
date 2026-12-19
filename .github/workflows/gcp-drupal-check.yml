@@ -1,0 +1,52 @@
+name: GCP Drupal 接続検証
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Drupal 11とPostgreSQL 17をNginx経由で検証
+    runs-on: ubuntu-latest
+    steps:
+      - name: 非公開のテストネットワークで起動
+        run: |
+          docker network create --internal drupal-check
+          db_password=$(openssl rand -hex 24)
+          docker run -d --name postgres --network drupal-check \
+            -e POSTGRES_PASSWORD="$db_password" -e POSTGRES_DB=drupal postgres:17-bookworm
+          docker run -d --name drupal --network drupal-check \
+            -e TEST_DB_PASSWORD="$db_password" drupal:11.5.1-apache
+          cat > "$RUNNER_TEMP/drupal-nginx.conf" <<'NGINX'
+          server {
+            listen 80;
+            location / {
+              proxy_set_header Host $host;
+              proxy_pass http://drupal;
+            }
+          }
+          NGINX
+          docker run -d --name nginx --network drupal-check \
+            --volume "$RUNNER_TEMP/drupal-nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:stable-alpine
+      - name: Drupalのインストール画面とPHPからのDB接続を確認
+        run: |
+          for attempt in {1..30}; do
+            if docker exec postgres pg_isready -q -h 127.0.0.1 -U postgres -d drupal; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec postgres psql -U postgres -d drupal -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION pg_trgm'
+          docker exec drupal php -r '
+            $db = new PDO("pgsql:host=postgres;dbname=drupal", "postgres", getenv("TEST_DB_PASSWORD"));
+            $score = $db->query("SELECT similarity(\x27drupal\x27, \x27drupal\x27)")->fetchColumn();
+            if ((float) $score !== 1.0) {
+              throw new RuntimeException("pg_trgm check failed");
+            }
+            echo "PHP PDO PostgreSQL and pg_trgm: OK\n";
+          '
+          docker exec nginx wget -qO- http://127.0.0.1/core/install.php > "$RUNNER_TEMP/drupal-installer.html"
+          grep -qi drupal "$RUNNER_TEMP/drupal-installer.html"
+          echo "Nginx -> Drupal installer: HTTP 200"
