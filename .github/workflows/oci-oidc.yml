@@ -1,4 +1,4 @@
-name: OCI OIDC jobs
+name: OCI 共通ワークフロー
 
 on:
   workflow_call:
@@ -32,13 +32,14 @@ permissions:
 
 jobs:
   verify:
+    name: OCI 接続確認
     if: github.workflow_ref == 'azulazulazula/oci-worktest-public/.github/workflows/oci-verify.yml@refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Install OCI SDK
+      - name: OCI SDK をインストール
         run: python -m pip install --quiet 'oci>=2,<3'
-      - name: Verify the private test bucket
+      - name: 非公開バケットを確認
         env:
           OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}
           OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
@@ -137,14 +138,15 @@ jobs:
           print(f"Verified private OCI bucket: {bucket_name}")
           PY
   resource-manager:
+    name: リソース管理
     if: github.workflow_ref == 'azulazulazula/oci-worktest-public/.github/workflows/resource-deploy.yml@refs/heads/main'
     environment: ${{ inputs.operation == 'apply' && 'oci-apply' || 'oci-plan' }}
     runs-on: ubuntu-latest
     timeout-minutes: 17
     steps:
-      - name: Install OCI SDK
+      - name: OCI SDK をインストール
         run: python -m pip install --quiet 'oci>=2,<3'
-      - name: Run Resource Manager job
+      - name: OCI の Plan または Apply を実行
         env:
           OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}
           OCI_OIDC_AUDIENCE: ${{ vars.OCI_OIDC_AUDIENCE }}
@@ -298,7 +300,7 @@ jobs:
                   operation=operation.upper(),
                   display_name=job_name,
                   job_operation_details=details,
-              ), opc_retry_token=retry_token).data
+              ), opc_retry_token=retry_token, retry_strategy=oci.retry.NoneRetryStrategy()).data
               print(f"OCI {operation.upper()} job: {job_name}", flush=True)
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
                   summary.write(f"## OCI {operation.upper()}\n\nFind job `{job_name}` in OCI Resource Manager.\n")
@@ -316,6 +318,22 @@ jobs:
               else:
                   raise SystemExit("Wait timed out; check the existing job in OCI before retrying")
           except oci.exceptions.ServiceError as error:
+              if operation == "plan" and stage == "create the Resource Manager job":
+                  hidden_values = (token, jwt, credentials, stack_id, os.environ["OCI_CLIENT_SECRET"],
+                                   os.environ["OCI_CLIENT_ID"], os.environ["OCI_DOMAIN_URL"], domain.hostname)
+                  message_text = error.message or ""
+                  for value in hidden_values:
+                      if value:
+                          message_text = message_text.replace(value, "[保護]")
+                  message_text = re.sub(r"ocid1\.[a-z0-9.\-]+", "[保護]", message_text)
+                  headers = error.headers or {}
+                  report = {
+                      "status": error.status,
+                      "opc_request_id": error.request_id,
+                      "retry_after": headers.get("Retry-After") or headers.get("retry-after"),
+                      "body": {"code": error.code, "message": message_text},
+                  }
+                  print("OCI_PLAN_CREATE_RESPONSE " + json.dumps(report, ensure_ascii=True), flush=True)
               known_codes = {
                   "TooManyRequests", "LimitExceeded", "QuotaExceeded",
                   "NotAuthorizedOrNotFound", "InvalidParameter", "Conflict",

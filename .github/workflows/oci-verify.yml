@@ -1,4 +1,4 @@
-name: Verify OCI access
+name: OCI 接続確認
 
 on:
   workflow_dispatch:
@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   verify:
+    name: OCI 接続確認
     uses: ./.github/workflows/oci-oidc.yml
     secrets:
       OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}

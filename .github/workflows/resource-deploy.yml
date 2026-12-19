@@ -36,6 +36,7 @@ concurrency:
 
 jobs:
   resource-manager:
+    name: リソース管理
     uses: ./.github/workflows/oci-oidc.yml
     secrets:
       OCI_DOMAIN_URL: ${{ secrets.OCI_DOMAIN_URL }}
