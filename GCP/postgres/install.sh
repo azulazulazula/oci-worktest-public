@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+package=${1:-postgresql-17}
 source_file=$(mktemp)
 lists_dir=$(mktemp -d)
 trap 'rm -f -- "$source_file"; rm -r -- "$lists_dir"' EXIT
@@ -16,4 +17,4 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get "${options[@]}" update
 apt-get "${options[@]}" -y --no-install-recommends \
   -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-  install postgresql-17
+  install "$package"
