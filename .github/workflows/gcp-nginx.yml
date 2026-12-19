@@ -1,0 +1,42 @@
+name: GCP Nginx パッケージ準備
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nginx:
+    name: Debian 12 用 Nginx を準備・検証
+    runs-on: ubuntu-latest
+    steps:
+      - name: Nginxと依存パッケージを取得
+        run: |
+          mkdir nginx-debs
+          docker run --rm --volume "$PWD/nginx-debs:/packages" debian:12-slim bash -euc '
+            rm -f /etc/apt/apt.conf.d/docker-clean
+            apt-get update
+            apt-get -y --download-only --no-install-recommends \
+              -o Dir::Cache::archives=/packages install nginx
+          '
+      - name: ネット接続なしでインストールとHTTP応答を確認
+        run: |
+          docker run --rm --network none --volume "$PWD/nginx-debs:/packages:ro" \
+            debian:12-slim bash -euc '
+              apt-get -y --no-download --no-install-recommends install /packages/*.deb
+              nginx -t
+              nginx
+              exec 3<>/dev/tcp/127.0.0.1/80
+              printf "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3
+              IFS= read -r response <&3
+              [[ "$response" == "HTTP/1.1 200 OK"* ]]
+              printf "%s\n" "$response"
+            '
+      - name: VMへの転送用パッケージを保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: nginx-debian12-amd64
+          path: nginx-debs/*.deb
+          if-no-files-found: error
+          retention-days: 3
