@@ -34,20 +34,23 @@ jobs:
             apt-get -y --download-only --no-install-recommends \
               -o Dir::Cache::archives=/packages install postgresql-17
           '
+          (cd postgres-debs && dpkg-scanpackages . /dev/null | gzip -c > Packages.gz)
       - name: ネット接続なしで起動とpg_trgmを確認
         run: |
           docker run --rm --network none --volume "$PWD/postgres-debs:/packages:ro" \
-            --volume "$PWD/GCP/postgres/check.sql:/check.sql:ro" debian:12-slim bash -euc '
-              export DEBIAN_FRONTEND=noninteractive
-              dpkg --install /packages/*.deb
+            --volume "$PWD/GCP/postgres:/scripts:ro" debian:12-slim bash -euc '
+              cd /packages
+              bash /scripts/install.sh
               pg_ctlcluster 17 main status || pg_ctlcluster 17 main start
-              runuser -u postgres -- psql -X --set=ON_ERROR_STOP=1 --file=/check.sql
+              runuser -u postgres -- psql -X --set=ON_ERROR_STOP=1 --file=/scripts/check.sql
             '
       - name: 検証したパッケージを保存
         uses: actions/upload-artifact@v4
         with:
           name: postgres-debian12-amd64
-          path: postgres-debs/*.deb
+          path: |
+            postgres-debs/*.deb
+            postgres-debs/Packages.gz
           if-no-files-found: error
           retention-days: 3
 
@@ -89,12 +92,11 @@ jobs:
                 --strict-host-key-checking=yes --ssh-key-expire-after=30m --quiet)
           remote_dir="postgres-debs-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gcloud compute ssh "$VM_NAME" "${args[@]}" --command="mkdir -m 700 -- '$remote_dir'"
-          gcloud compute scp postgres-debs/*.deb GCP/postgres/check.sql "$VM_NAME:$remote_dir/" "${args[@]}"
+          gcloud compute scp postgres-debs/*.deb postgres-debs/Packages.gz GCP/postgres/install.sh GCP/postgres/check.sql "$VM_NAME:$remote_dir/" "${args[@]}"
           gcloud compute ssh "$VM_NAME" "${args[@]}" --command="
             set -e
             cd '$remote_dir'
-            sudo env DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold \
-              --install --skip-same-version --refuse-downgrade ./*.deb
+            sudo bash install.sh
             sudo systemctl enable --now postgresql
             sudo pg_ctlcluster 17 main status
             sudo -u postgres psql -X --set=ON_ERROR_STOP=1 < check.sql
