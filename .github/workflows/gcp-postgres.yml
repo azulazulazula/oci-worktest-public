@@ -1,0 +1,94 @@
+name: GCP PostgreSQL 導入
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gcp-drupal-test-postgres
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: PostgreSQLの準備とオフライン検証
+    runs-on: ubuntu-latest
+    steps:
+      - name: 検証用SQLを取得
+        uses: actions/checkout@v4
+      - name: PostgreSQLと依存パッケージを取得
+        run: |
+          mkdir postgres-debs
+          docker run --rm --volume "$PWD/postgres-debs:/packages" debian:12-slim bash -euc '
+            rm -f /etc/apt/apt.conf.d/docker-clean
+            apt-get update
+            apt-get -y --download-only --no-install-recommends \
+              -o Dir::Cache::archives=/packages install postgresql-15
+          '
+      - name: ネット接続なしで起動とpg_trgmを確認
+        run: |
+          docker run --rm --network none --volume "$PWD/postgres-debs:/packages:ro" \
+            --volume "$PWD/GCP/postgres/check.sql:/check.sql:ro" debian:12-slim bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              dpkg --install /packages/*.deb
+              pg_ctlcluster 15 main status || pg_ctlcluster 15 main start
+              runuser -u postgres -- psql -X --set=ON_ERROR_STOP=1 --file=/check.sql
+            '
+      - name: 検証したパッケージを保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-debian12-amd64
+          path: postgres-debs/*.deb
+          if-no-files-found: error
+          retention-days: 3
+
+  deploy:
+    name: 承認後に非公開VMへ導入
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment: gcp-postgres
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VM_NAME: drupal-test
+      VM_ZONE: us-west1-b
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      SSH_HOST_KEY: ${{ vars.GCP_POSTGRES_SSH_HOST_KEY }}
+    steps:
+      - name: 検証用SQLを取得
+        uses: actions/checkout@v4
+      - name: 検証したパッケージを取得
+        uses: actions/download-artifact@v4
+        with:
+          name: postgres-debian12-amd64
+          path: postgres-debs
+      - name: GCPにOIDCで接続
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_POSTGRES_PROVIDER }}
+          service_account: ${{ vars.GCP_POSTGRES_SERVICE_ACCOUNT }}
+      - name: Google Cloud CLIを準備
+        uses: google-github-actions/setup-gcloud@v3
+      - name: IAP経由でPostgreSQLを導入して確認
+        shell: bash
+        run: |
+          test -n "$SSH_HOST_KEY"
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$SSH_HOST_KEY" > "$HOME/.ssh/google_compute_known_hosts"
+          args=(--project="$GCP_PROJECT_ID" --zone="$VM_ZONE" --tunnel-through-iap
+                --strict-host-key-checking=yes --ssh-key-expire-after=30m --quiet)
+          remote_dir=$(gcloud compute ssh "$VM_NAME" "${args[@]}" --command='mktemp -d "$HOME/postgres-debs.XXXXXXXX"')
+          [[ "$remote_dir" =~ ^/home/[[:alnum:]_-]+/postgres-debs\.[[:alnum:]]{8}$ ]]
+          gcloud compute scp postgres-debs/*.deb GCP/postgres/check.sql "$VM_NAME:$remote_dir/" "${args[@]}"
+          gcloud compute ssh "$VM_NAME" "${args[@]}" --command="
+            set -e
+            cd '$remote_dir'
+            sudo env DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold \
+              --install --skip-same-version --refuse-downgrade ./*.deb
+            sudo systemctl enable --now postgresql
+            sudo pg_ctlcluster 15 main status
+            sudo -u postgres psql -X --set=ON_ERROR_STOP=1 < check.sql
+            systemctl is-active nginx
+          "
