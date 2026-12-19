@@ -20,11 +20,19 @@ jobs:
       - name: PostgreSQLと依存パッケージを取得
         run: |
           mkdir postgres-debs
-          docker run --rm --volume "$PWD/postgres-debs:/packages" debian:12-slim bash -euc '
+          curl --fail --silent --show-error --location \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc --output "$RUNNER_TEMP/pgdg.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/pgdg.asc" |
+            awk -F: '$1 == "fpr" {print $10}' | grep -Fx B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+          docker run --rm --volume "$PWD/postgres-debs:/packages" \
+            --volume "$RUNNER_TEMP/pgdg.asc:/usr/share/keyrings/pgdg.asc:ro" \
+            --volume /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro \
+            debian:12-slim bash -euc '
             rm -f /etc/apt/apt.conf.d/docker-clean
+            echo "deb [signed-by=/usr/share/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list
             apt-get update
             apt-get -y --download-only --no-install-recommends \
-              -o Dir::Cache::archives=/packages install postgresql-15
+              -o Dir::Cache::archives=/packages install postgresql-17
           '
       - name: ネット接続なしで起動とpg_trgmを確認
         run: |
@@ -32,7 +40,7 @@ jobs:
             --volume "$PWD/GCP/postgres/check.sql:/check.sql:ro" debian:12-slim bash -euc '
               export DEBIAN_FRONTEND=noninteractive
               dpkg --install /packages/*.deb
-              pg_ctlcluster 15 main status || pg_ctlcluster 15 main start
+              pg_ctlcluster 17 main status || pg_ctlcluster 17 main start
               runuser -u postgres -- psql -X --set=ON_ERROR_STOP=1 --file=/check.sql
             '
       - name: 検証したパッケージを保存
@@ -79,8 +87,8 @@ jobs:
           printf '%s\n' "$SSH_HOST_KEY" > "$HOME/.ssh/google_compute_known_hosts"
           args=(--project="$GCP_PROJECT_ID" --zone="$VM_ZONE" --tunnel-through-iap
                 --strict-host-key-checking=yes --ssh-key-expire-after=30m --quiet)
-          remote_dir=$(gcloud compute ssh "$VM_NAME" "${args[@]}" --command='mktemp -d "$HOME/postgres-debs.XXXXXXXX"')
-          [[ "$remote_dir" =~ ^/home/[[:alnum:]_-]+/postgres-debs\.[[:alnum:]]{8}$ ]]
+          remote_dir="postgres-debs-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gcloud compute ssh "$VM_NAME" "${args[@]}" --command="mkdir -m 700 -- '$remote_dir'"
           gcloud compute scp postgres-debs/*.deb GCP/postgres/check.sql "$VM_NAME:$remote_dir/" "${args[@]}"
           gcloud compute ssh "$VM_NAME" "${args[@]}" --command="
             set -e
@@ -88,7 +96,7 @@ jobs:
             sudo env DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold \
               --install --skip-same-version --refuse-downgrade ./*.deb
             sudo systemctl enable --now postgresql
-            sudo pg_ctlcluster 15 main status
+            sudo pg_ctlcluster 17 main status
             sudo -u postgres psql -X --set=ON_ERROR_STOP=1 < check.sql
             systemctl is-active nginx
           "

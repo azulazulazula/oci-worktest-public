@@ -2,6 +2,9 @@ BEGIN;
 
 DO $check$
 BEGIN
+  IF current_setting('server_version_num')::integer < 160000 THEN
+    RAISE EXCEPTION 'Drupal 11 requires PostgreSQL 16 or later';
+  END IF;
   IF current_setting('listen_addresses') <> 'localhost' THEN
     RAISE EXCEPTION 'PostgreSQL must listen on localhost';
   END IF;
