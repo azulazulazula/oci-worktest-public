@@ -1,37 +1,106 @@
-name: GCP Terraform Plan
+name: GCP Terraform Plan・Apply
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: gcp-drupal-test-terraform
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+  STATE_BUCKET: ${{ vars.GCP_STATE_BUCKET }}
+  TERRAFORM_VERSION: "1.17.3"
 
 jobs:
   plan:
     name: GCP 構成の確認
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      plan_uri: ${{ steps.plan.outputs.plan_uri }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
     defaults:
       run:
+        shell: bash
         working-directory: GCP/terraform/drupal-test
-    env:
-      TF_IN_AUTOMATION: "true"
-      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
     steps:
       - name: ソースコードを取得
         uses: actions/checkout@v4
       - name: Terraformを準備
         uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: "1.14.0"
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
       - name: GCPにOIDCで接続
         uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_PLAN_SERVICE_ACCOUNT }}
+      - name: Google Cloud CLIを準備
+        uses: google-github-actions/setup-gcloud@v3
       - name: Terraformを初期化
-        run: terraform init -input=false -lockfile=readonly
+        run: terraform init -input=false -lockfile=readonly -backend-config="bucket=$STATE_BUCKET"
       - name: Terraformの構成を検証
         run: terraform validate -no-color
       - name: Planを実行
-        run: terraform plan -input=false -no-color
+        id: plan
+        run: |
+          plan_file="$RUNNER_TEMP/drupal.tfplan"
+          terraform plan -input=false -no-color -lock=false -out="$plan_file" > "$RUNNER_TEMP/terraform-plan.log"
+          terraform show -json "$plan_file" | jq -r '
+            [.resource_changes[]? | select(.mode == "managed")] as $changes |
+            def count($action): [$changes[] | select(.change.actions | index($action))] | length;
+            "Plan: \(count("create")) to add, \(count("update")) to change, \(count("delete")) to destroy.",
+            ($changes[] | select(.change.actions != ["no-op"]) | "\(.address): \(.change.actions | join(", "))")
+          ' | tee -a "$GITHUB_STEP_SUMMARY"
+          plan_uri="gs://$STATE_BUCKET/plans/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tfplan"
+          gcloud storage cp --if-generation-match=0 "$plan_file" "$plan_uri"
+          echo "plan_uri=$plan_uri" >> "$GITHUB_OUTPUT"
+          echo "plan_sha256=$(sha256sum "$plan_file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  apply:
+    name: GCP 承認済みPlanの適用
+    runs-on: ubuntu-latest
+    needs: plan
+    environment: gcp-apply
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: GCP/terraform/drupal-test
+    env:
+      PLAN_URI: ${{ needs.plan.outputs.plan_uri }}
+      PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+    steps:
+      - name: ソースコードを取得
+        uses: actions/checkout@v4
+      - name: Terraformを準備
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: GCPにApply用の権限で接続
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_APPLY_SERVICE_ACCOUNT }}
+      - name: Google Cloud CLIを準備
+        uses: google-github-actions/setup-gcloud@v3
+      - name: Terraformを初期化
+        run: terraform init -input=false -lockfile=readonly -backend-config="bucket=$STATE_BUCKET"
+      - name: 承認されたPlanを適用
+        run: |
+          plan_file="$RUNNER_TEMP/drupal.tfplan"
+          gcloud storage cp "$PLAN_URI" "$plan_file"
+          printf '%s  %s\n' "$PLAN_SHA256" "$plan_file" | sha256sum --check --status
+          terraform apply -input=false -no-color "$plan_file" > "$RUNNER_TEMP/terraform-apply.log"
+          tail -n 2 "$RUNNER_TEMP/terraform-apply.log"

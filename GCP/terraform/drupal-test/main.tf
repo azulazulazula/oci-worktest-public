@@ -1,6 +1,10 @@
 terraform {
   required_version = "~> 1.14"
 
+  backend "gcs" {
+    prefix = "state/drupal-test"
+  }
+
   required_providers {
     google = {
       source  = "hashicorp/google"
