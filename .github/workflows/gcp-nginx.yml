@@ -24,7 +24,7 @@ jobs:
         run: |
           docker run --rm --network none --volume "$PWD/nginx-debs:/packages:ro" \
             debian:12-slim bash -euc '
-              apt-get -y --no-download --no-install-recommends install /packages/*.deb
+              dpkg --install /packages/*.deb
               nginx -t
               nginx
               exec 3<>/dev/tcp/127.0.0.1/80

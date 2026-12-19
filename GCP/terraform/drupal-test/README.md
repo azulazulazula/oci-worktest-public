@@ -9,7 +9,7 @@ $gcpProject = 'GCPプロジェクトID'
 $packages = (Get-ChildItem -File -Filter '*.deb').FullName
 gcloud compute ssh drupal-test --project=$gcpProject --zone=us-west1-b --tunnel-through-iap --command='mkdir -p ~/nginx-debs'
 gcloud compute scp $packages 'drupal-test:~/nginx-debs/' --project=$gcpProject --zone=us-west1-b --tunnel-through-iap
-gcloud compute ssh drupal-test --project=$gcpProject --zone=us-west1-b --tunnel-through-iap --command='sudo apt-get -y --no-download --no-install-recommends install ~/nginx-debs/*.deb && sudo nginx -t && sudo systemctl enable --now nginx'
+gcloud compute ssh drupal-test --project=$gcpProject --zone=us-west1-b --tunnel-through-iap --command='sudo dpkg --install ~/nginx-debs/*.deb && sudo nginx -t && sudo systemctl enable --now nginx'
 ```
 
 Windowsのブラウザで確認するには、次のコマンドを実行したまま
