@@ -1,4 +1,4 @@
-name: リソース投入
+name: OCI リソース投入
 
 on:
   workflow_dispatch:
