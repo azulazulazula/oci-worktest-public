@@ -4,6 +4,10 @@ Tokyo stack for Ubuntu 24.04. Nginx uses one AMD Micro. Drupal 11 and PostgreSQL
 
 Set the target compartment, availability domain, compatible Ubuntu platform image IDs, SSH public key, and the administrator's IPv4 /32 as Resource Manager stack variables. The GitHub workflow selects the stack by alias. Review the Plan before approving Apply.
 
+## Staged rollout
+
+Set the Resource Manager stack variable `deploy_private_tier` to `false` for the initial Nginx deployment. The proxy starts before its Drupal upstream is available. Set it to `true` in a subsequent reviewed Plan to add the private subnet, NAT Gateway, Drupal, and PostgreSQL.
+
 ## First login after an approved Apply
 
 1. Wait for `sudo cloud-init status --wait` on all three VMs. The proxy public IP is in the Terraform output. Reach the private VMs through the proxy using SSH ProxyJump.

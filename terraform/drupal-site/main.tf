@@ -18,6 +18,12 @@ variable "amd_image_ocid" { type = string }
 variable "arm_image_ocid" { type = string }
 variable "ssh_public_key" { type = string }
 
+variable "deploy_private_tier" {
+  description = "Deploy the private subnet, NAT Gateway, Drupal, and PostgreSQL."
+  type        = bool
+  default     = true
+}
+
 variable "admin_cidr" {
   description = "Single trusted IPv4 address in CIDR format for SSH."
   type        = string
@@ -66,13 +72,22 @@ resource "oci_core_internet_gateway" "site" {
 }
 
 resource "oci_core_nat_gateway" "site" {
+  count          = var.deploy_private_tier ? 1 : 0
   compartment_id = var.compartment_ocid
   vcn_id         = oci_core_vcn.site.id
   display_name   = "drupal-private-egress"
 }
 
+moved {
+  from = oci_core_nat_gateway.site
+  to   = oci_core_nat_gateway.site[0]
+}
+
 resource "oci_core_route_table" "site" {
-  for_each       = { public = oci_core_internet_gateway.site.id, private = oci_core_nat_gateway.site.id }
+  for_each = merge(
+    { public = oci_core_internet_gateway.site.id },
+    var.deploy_private_tier ? { private = oci_core_nat_gateway.site[0].id } : {},
+  )
   compartment_id = var.compartment_ocid
   vcn_id         = oci_core_vcn.site.id
   display_name   = "drupal-${each.key}"
@@ -91,7 +106,10 @@ resource "oci_core_security_list" "empty" {
 }
 
 resource "oci_core_subnet" "site" {
-  for_each                   = { public = "10.42.10.0/24", private = "10.42.20.0/24" }
+  for_each = merge(
+    { public = "10.42.10.0/24" },
+    var.deploy_private_tier ? { private = "10.42.20.0/24" } : {},
+  )
   compartment_id             = var.compartment_ocid
   vcn_id                     = oci_core_vcn.site.id
   cidr_block                 = each.value
@@ -135,7 +153,7 @@ resource "oci_core_network_security_group_security_rule" "egress" {
 }
 
 resource "oci_core_instance" "node" {
-  for_each            = local.nodes
+  for_each            = { for name, node in local.nodes : name => node if name == "nginx" || var.deploy_private_tier }
   availability_domain = var.availability_domain
   compartment_id      = var.compartment_ocid
   display_name        = "drupal-${each.key}"
