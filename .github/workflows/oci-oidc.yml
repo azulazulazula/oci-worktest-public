@@ -265,6 +265,7 @@ jobs:
               return f"GitHub {operation} {suffix}"
 
           client = ResourceManagerClient({"region": "ap-tokyo-1"}, signer=signer)
+          options = models.TerraformAdvancedOptions(parallelism=1) if stack_alias == "DRUPAL" else None
           stage = "read the reviewed Plan"
           try:
               if operation == "apply":
@@ -283,9 +284,10 @@ jobs:
                       operation="APPLY",
                       execution_plan_strategy="FROM_PLAN_JOB_ID",
                       execution_plan_job_id=plan_id,
+                      terraform_advanced_options=options,
                   )
               else:
-                  details = models.CreatePlanJobOperationDetails(operation="PLAN")
+                  details = models.CreatePlanJobOperationDetails(operation="PLAN", terraform_advanced_options=options)
 
               stage = "create the Resource Manager job"
               run_id = os.environ["GITHUB_RUN_ID"]
